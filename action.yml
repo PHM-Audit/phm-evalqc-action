@@ -1,0 +1,37 @@
+name: 'PHM EvalQC - eval dataset quality check'
+description: 'Deterministic quality check for evaluation datasets (csv/jsonl): answer validity, duplicate options, ambiguous answers, conflicting duplicates, format consistency. Five mechanical checks, zero network calls, zero LLM.'
+branding:
+  icon: 'check-circle'
+  color: 'blue'
+inputs:
+  files:
+    description: 'Files or globs to check (space-separated), e.g. "data/*.jsonl eval/*.csv"'
+    required: true
+  fail-on:
+    description: 'Severity that fails the step: findings | never'
+    required: false
+    default: 'findings'
+  multi-labels:
+    description: 'Optional comma-separated list of columns that hold multi-answer labels'
+    required: false
+    default: ''
+runs:
+  using: 'composite'
+  steps:
+    - name: Run EvalQC
+      id: evalqc
+      shell: bash
+      run: |
+        python3 "$GITHUB_ACTION_PATH/evalqc.py" ${{ inputs.multi-labels != '' && format('--multi-labels "{0}"', inputs.multi-labels) || '' }} ${{ inputs.files }} > report.txt 2>&1
+        cat report.txt
+        while IFS= read -r line; do
+          echo "::warning title=EvalQC::$line"
+        done < <(grep -E '^(C[1-5])' report.txt || true)
+    - name: Gate
+      if: ${{ inputs.fail-on == 'findings' && steps.evalqc.outcome != 'skipped' }}
+      shell: bash
+      run: |
+        if grep -qE '总判定: (FLAG|VETO)' report.txt; then
+          echo "EvalQC found dataset issues (see warnings above)"; exit 1
+        fi
+        echo "EvalQC: clean"
