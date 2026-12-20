@@ -1,0 +1,89 @@
+{
+ "tool": "EvalQC v1.0 (PHM-Audit)",
+ "target": "ruixiangcui/AGIEval data/v1_1 (21 files, 8276 rows)",
+ "date": "2026-12-20",
+ "scanned": {
+  "aqua-rat": {
+   "rows": 254,
+   "findings": {
+    "C3_ambiguous": 4,
+    "C2_dup_options": 3
+   }
+  },
+  "gaokao-chemistry": {
+   "rows": 204,
+   "findings": {
+    "C5_dup_rows": 8
+   }
+  },
+  "gaokao-chinese": {
+   "rows": 246,
+   "findings": {
+    "C5_dup_rows": 17
+   }
+  },
+  "gaokao-english": {
+   "rows": 306,
+   "findings": {
+    "C5_dup_rows": 11
+   }
+  },
+  "gaokao-geography": {
+   "rows": 199,
+   "findings": {
+    "C5_dup_rows": 1
+   }
+  },
+  "gaokao-mathcloze": {
+   "rows": 118,
+   "findings": {
+    "C5_dup_rows": 2
+   }
+  },
+  "gaokao-mathqa": {
+   "rows": 351,
+   "findings": {
+    "C2_dup_options": 1,
+    "C5_dup_rows": 3,
+    "C5_mixed_multi_formats": 1
+   }
+  },
+  "gaokao-physics": {
+   "rows": 174,
+   "findings": {
+    "C5_dup_rows": 5
+   }
+  },
+  "jec-qa-kd": {
+   "rows": 479,
+   "findings": {
+    "C3_ambiguous": 1
+   }
+  },
+  "lsat-rc": {
+   "rows": 269,
+   "findings": {
+    "C2_dup_options": 1
+   }
+  },
+  "sat-en-without-passage": {
+   "rows": 206,
+   "findings": {
+    "C4_conflict": 1
+   }
+  },
+  "sat-en": {
+   "rows": 206,
+   "findings": {
+    "C4_conflict": 1
+   }
+  }
+ },
+ "findings_summary": {},
+ "highlights": {
+  "sat-en (lines 101-102, 1-based)": "conflicting duplicate — identical question+options+passage, label B vs A: one must be wrong (also in sat-en-without-passage, same source)",
+  "jec-qa-kd (line 188, 1-based)": "answer lands on duplicate pair A=D, label=D",
+  "gaokao-chinese": "17 duplicate row pairs — largest duplication cluster"
+ },
+ "total_rows": 7272
+}
