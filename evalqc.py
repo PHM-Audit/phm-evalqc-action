@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""EvalQC v1.0 — AI评测基准数据质检器（PHM-Audit）
+"""EvalQC v1.1 — AI评测基准数据质检器（PHM-Audit）
 
 对评测数据集(csv/jsonl)做五项机械检查:
   C1 答案合法性      label/answer 不在合法字母域
@@ -8,6 +8,10 @@
   C4 同题异答案      题干+选项全同但答案不同 → 必有一错
   C5 格式一致性      多选答案分隔符约定在同文件内混用
 附: 跨文件/文件内精确重复组统计、答案分布、空题、空选项。
+v1.1 (2026-12-23, 三方共识spec: lm-evaluation-harness#4926):
+  C2n 数值等价重复   分数/小数/百分比明确等价的选项对(保守: 仅确定等价合并)
+  分母影响汇总       C3=unscorable(出分母+排除数报告) / C2=flagged scorable(留分母)
+  审计链             文件级sha256 + 扫描参数记录(结果可复现性)
 
 设计原则(与PHM判定核同源):
   - 纯机械检查，零LLM调用，零网络，结果可复算
@@ -84,6 +88,32 @@ def load_rows(path, forced_cols=None):
 def yield_fail(path, i, kind):
     print(f"  !! {kind}: {os.path.basename(path)} line {i}", file=sys.stderr)
 
+# ---------- 数值归一化(保守) ----------
+def norm_num(s):
+    """明确的数值等价才归一: 1/2 == 0.5 == 50%。字符串相似但数值不同不合并。
+    返回 (canonical, kind) 或 None。"""
+    s = s.strip()
+    if not s: return None
+    # 百分比
+    m = re.fullmatch(r'([+\-]?\d+(?:\.\d+)?)\s*%', s)
+    if m:
+        try: return (f'{float(m.group(1))/100:.10g}', 'pct')
+        except: return None
+    # 分数 a/b
+    m = re.fullmatch(r'([+\-]?\d+)\s*/\s*([+\-]?\d+)', s)
+    if m:
+        try:
+            b = int(m.group(2))
+            if b == 0: return None
+            return (f'{int(m.group(1))/b:.10g}', 'frac')
+        except: return None
+    # 小数/整数(带符号)
+    m = re.fullmatch(r'[+\-]?\d+(?:\.\d+)?', s)
+    if m:
+        try: return (f'{float(s):.10g}', 'dec')
+        except: return None
+    return None
+
 # ---------- 检查层 ----------
 def check_file(path, rows, multi_labels=None, seen_global=None, results=None):
     """multi_labels: 允许的多选token集合(如 {'AB','AC','AD','BC','BD','CD'})"""
@@ -112,13 +142,26 @@ def check_file(path, rows, multi_labels=None, seen_global=None, results=None):
                     local['C1_bad_answer'].append((name, i, a))
             if not len(opts):
                 local['C1_bad_answer'].append((name, i, a + ' (no options)'))
-        # C2/C3 选项重复+歧义
+        # C2/C3 选项重复+歧义 (v1.1: 分母政策——C3=unscorable出分母, C2=flagged留分母)
         if len(nz) >= 2 and len(set(nz)) < len(nz):
             dups = [f"{LETTERS[x]}={LETTERS[y]}" for x in range(len(opts)) for y in range(x+1, len(opts)) if opts[x] and opts[x] == opts[y]]
             if a and ',' not in a and any(a in p.split('=') for p in dups):
                 local['C3_ambiguous'].append((name, i, dups, a))
             else:
                 local['C2_dup_options'].append((name, i, dups, a))
+        # C2n 数值等价重复 (保守归一化; gold命中→C3级unscorable)
+        elif len(nz) >= 2:
+            norms = [(x, norm_num(opts[x])) for x in range(len(opts)) if opts[x]]
+            npairs = []
+            for xi, (x, nv) in enumerate(norms):
+                for (y, nv2) in norms[xi+1:]:
+                    if nv and nv2 and nv[0] == nv2[0]:
+                        npairs.append((f"{LETTERS[x]}={LETTERS[y]}", opts[x], opts[y], nv[1]))
+            if npairs:
+                if a and ',' not in a and any(a in p[0].split('=') for p in npairs):
+                    local['C3_ambiguous'].append((name, i, [p[0] for p in npairs], a))
+                else:
+                    local['C2n_num_equiv_dups'].append((name, i, [(p[0], p[1], p[2]) for p in npairs], a))
         # C4 同题异答案 (文件内+跨文件) — key用完整字段不截断(截断窗口被passage挤占会造成假重复, 12-17回归实锤)
         key = (q, tuple(opts))
         if q.strip():
@@ -177,11 +220,24 @@ def main():
         total += len(rows)
         files_data[p] = check_file(p, rows, set(args.multi.split(',')) if args.multi else None)
     out = finalize(files_data)
+    import hashlib
+    file_hashes = {}
+    for p in paths:
+        try: file_hashes[os.path.basename(p)] = hashlib.sha256(open(p, 'rb').read()).hexdigest()[:16]
+        except: pass
+    n_c3 = len(out.get('C3_ambiguous', []))
+    n_c2 = len(out.get('C2_dup_options', [])) + len(out.get('C2n_num_equiv_dups', []))
     result = {
-        'tool': 'EvalQC v1.0 (PHM-Audit)',
+        'tool': 'EvalQC v1.1 (PHM-Audit)',
         'scanned': {'files': len(paths), 'rows': total},
         'findings': {k: v for k, v in out.items()},
         'answer_dist': answer_dist(files_data),
+        'denominator_impact': {
+            'policy': 'C3 gold-in-pair = unscorable, leaves denominator, report exclusion count; C2/C2n wrong-pair = scorable, flagged, stays in',
+            'unscorable_excluded': n_c3,
+            'flagged_scorable': n_c2,
+            'score_basis_note': 'report pre/post-repair scores against the same hash basis; eval-config (few-shot/template/seed/harness) must be recorded alongside for comparability'},
+        'audit': {'file_hashes_sha256_16': file_hashes, 'cols': args.cols, 'multi': args.multi},
     }
     print(f"== EvalQC == files={len(paths)} rows={total}")
     for k in sorted(out): print(f"  {k}: {len(out[k])}")
