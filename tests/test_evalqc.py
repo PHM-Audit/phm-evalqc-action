@@ -8,7 +8,7 @@
   T3 禁止升级 + 有效选项数 —— 错配对保持可评分，flag 旁报 4→3（25%→33%）
 外加 v1.1 自抓的两处舍入 bug 的回归（10 位有效数字误合并 / 大整数浮点精度误合并）。
 """
-import os, sys, unittest
+import json, os, subprocess, sys, tempfile, unittest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 import evalqc
 
@@ -110,6 +110,72 @@ class TestNeverPromoteAndEffectiveOptions(unittest.TestCase):
     def test_unchanged_option_space(self):
         info = evalqc.effective_options(['a', 'b', 'c', 'd'])
         self.assertEqual(info['guess_odds'], '25.0% (unchanged)')
+
+class TestMixedDuplicates(unittest.TestCase):
+    def test_numeric_gold_pair_with_identical_distractors(self):
+        for answer in ('A', 'B'):
+            with self.subTest(answer=answer):
+                loc = run(['1/2', '0.5', '2', '2'], answer)
+                self.assertEqual(len(loc['C3_ambiguous']), 1)
+                _, _, pairs, gold, info = loc['C3_ambiguous'][0]
+                self.assertEqual(set(pairs), {'A=B', 'C=D'})
+                self.assertEqual(gold, answer)
+                self.assertEqual(info['shift'], '4->2')
+                self.assertFalse(loc['C2_dup_options'] or loc['C2n_num_equiv_dups'])
+
+    def test_numeric_gold_overlaps_exact_pair(self):
+        loc = run(['1/2', '1/2', '50%', '1'], 'C')
+        self.assertEqual(len(loc['C3_ambiguous']), 1)
+        self.assertEqual(set(loc['C3_ambiguous'][0][2]), {'A=B', 'A=C', 'B=C'})
+
+    def test_two_distractor_pairs_count_once(self):
+        loc = run(['3', '1/2', '50%', '2', '2'], 'A')
+        self.assertEqual(len(loc['C2_dup_options']), 1)
+        self.assertEqual(loc['C2_dup_options'][0][4]['shift'], '5->3')
+        self.assertFalse(loc['C2n_num_equiv_dups'] or loc['C3_ambiguous'])
+
+    def test_near_gold_with_exact_distractors_is_warning_only_for_gold(self):
+        loc = run(['1/3', '0.333', '2', '2'], 'A')
+        self.assertEqual(len(loc['W1_near_duplicate_numeric']), 1)
+        self.assertEqual(len(loc['C2_dup_options']), 1)
+        self.assertFalse(loc['C3_ambiguous'] or loc['C2n_num_equiv_dups'])
+
+
+class TestAquaRatScoring(unittest.TestCase):
+    def test_item_118_letter_scoring(self):
+        # Only the choices and key from AGIEval v1.1, one-based line 118.
+        # https://github.com/ruixiangcui/AGIEval/blob/4673402118fa180356be106f0fc73350bd5bc7df/data/v1_1/aqua-rat.jsonl#L118
+        choices = ['(A)8.75', '(B)8.79', '(C)8.75', '(D)8.71', '(E)8.72']
+        gold = 'C'
+        row = dict(question='Item 118', options=choices, label=gold)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, 'case.jsonl')
+            dst = os.path.join(tmp, 'report.json')
+            with open(src, 'w', encoding='utf-8') as f:
+                print(json.dumps(row), file=f)
+            subprocess.run([sys.executable, evalqc.__file__, src, '--out', dst],
+                           check=True, capture_output=True)
+            with open(dst, encoding='utf-8') as f:
+                report = json.load(f)
+        self.assertEqual(report['findings']['C3_ambiguous'][0][2:4], [['A=C'], gold])
+        self.assertEqual(report['denominator_impact']['unscorable_excluded'], 1)
+        self.assertEqual(report['denominator_impact']['flagged_scorable'], 0)
+
+        # Synthetic likelihoods, no model. Mirror raw and length-normalized
+        # first-argmax scoring for this finite, single-key example only.
+        # https://github.com/EleutherAI/lm-evaluation-harness/blob/65a25f43a712bceced763bcb2a1e31e16936253f/lm_eval/tasks/agieval/utils.py#L262
+        def score(values):
+            winner = max(range(len(values)), key=values.__getitem__)
+            return int('ABCDE'[winner] == gold)
+
+        self.assertEqual(choices[0][3:], choices[2][3:])
+        for scores, expected in [([-1, -5, -2, -5, -5], 0),  # A wins
+                                 ([-2, -5, -1, -5, -5], 1),  # C wins
+                                 ([-1, -5, -1, -5, -5], 0)]:  # A/C tie
+            with self.subTest(scores=scores):
+                normalized = [s / len(c) for s, c in zip(scores, choices)]
+                self.assertEqual((score(scores), score(normalized)), (expected, expected))
+
 
 class TestDeterminism(unittest.TestCase):
     def test_same_input_same_output(self):
