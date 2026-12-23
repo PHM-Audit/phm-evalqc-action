@@ -192,37 +192,33 @@ def check_file(path, rows, multi_labels=None, seen_global=None, results=None):
                     local['C1_bad_answer'].append((name, i, a))
             if not len(opts):
                 local['C1_bad_answer'].append((name, i, a + ' (no options)'))
-        # C2/C3 选项重复+歧义 (v1.1: 分母政策——C3=unscorable出分母, C2=flagged留分母; v1.2: flag旁报有效选项数)
-        if len(nz) >= 2 and len(set(nz)) < len(nz):
-            dups = [f"{LETTERS[x]}={LETTERS[y]}" for x in range(len(opts)) for y in range(x+1, len(opts)) if opts[x] and opts[x] == opts[y]]
-            info = effective_options(opts)
-            if a and ',' not in a and any(a in p.split('=') for p in dups):
-                local['C3_ambiguous'].append((name, i, dups, a, info))
-            else:
-                local['C2_dup_options'].append((name, i, dups, a, info))
-        # C2n 数值等价重复 (v1.2: 有理数精确相等, 零舍入; gold命中→C3级unscorable; 错配对永不升级)
-        elif len(nz) >= 2:
-            norms = [(x, norm_num(opts[x])) for x in range(len(opts)) if opts[x]]
-            npairs = []
-            for xi, (x, nv) in enumerate(norms):
-                for (y, nv2) in norms[xi+1:]:
-                    if nv and nv2 and nv[0] == nv2[0]:
-                        npairs.append((f"{LETTERS[x]}={LETTERS[y]}", opts[x], opts[y], nv[1]))
-            if npairs:
-                info = effective_options(opts)
-                if a and ',' not in a and any(a in p[0].split('=') for p in npairs):
-                    local['C3_ambiguous'].append((name, i, [p[0] for p in npairs], a, info))
-                else:
-                    local['C2n_num_equiv_dups'].append((name, i, [(p[0], p[1], p[2]) for p in npairs], a, info))
-        # W1 近似重复数值选项 (v1.2: 仅警告——永不并入C2/C3, 不改变可评分性; eshaanjain26裁决)
+        # Check both kinds of equality before deciding whether the key is ambiguous.
+        # A repeated distractor can coexist with a numerically equivalent gold pair.
         if len(nz) >= 2:
             parsed = [(x, norm_num(opts[x])) for x in range(len(opts)) if opts[x]]
-            near = []
+            dups, npairs, near = [], [], []
             for xi, (x, n1) in enumerate(parsed):
-                for (y, n2) in parsed[xi+1:]:
-                    if n1 and n2:
-                        r = near_dup_reason(n1, n2)
-                        if r: near.append((f"{LETTERS[x]}={LETTERS[y]}", opts[x], opts[y], r))
+                for y, n2 in parsed[xi+1:]:
+                    if opts[x] == opts[y]:
+                        dups.append(f"{LETTERS[x]}={LETTERS[y]}")
+                    elif n1 and n2:
+                        if n1[0] == n2[0]:
+                            npairs.append((f"{LETTERS[x]}={LETTERS[y]}", opts[x], opts[y]))
+                        else:
+                            reason = near_dup_reason(n1, n2)
+                            if reason:
+                                near.append((f"{LETTERS[x]}={LETTERS[y]}", opts[x], opts[y], reason))
+
+            # One denominator decision per row. W1 stays independent of C2/C2n/C3.
+            if dups or npairs:
+                info = effective_options(opts)
+                pairs = dups + [p[0] for p in npairs]
+                if a and ',' not in a and any(a in p.split('=') for p in pairs):
+                    local['C3_ambiguous'].append((name, i, pairs, a, info))
+                elif dups:
+                    local['C2_dup_options'].append((name, i, dups, a, info))
+                else:
+                    local['C2n_num_equiv_dups'].append((name, i, npairs, a, info))
             if near:
                 local['W1_near_duplicate_numeric'].append((name, i, near, a))
         # C4 同题异答案 (文件内+跨文件) — key用完整字段不截断(截断窗口被passage挤占会造成假重复, 12-17回归实锤)
