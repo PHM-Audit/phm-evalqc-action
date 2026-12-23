@@ -187,3 +187,38 @@ class TestDeterminism(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestW1RulesV13(unittest.TestCase):
+    """v1.3 W1 rules per eshaanjain26 (lm-evaluation-harness#4926, issuecomment-8002500110)."""
+
+    def reason(self, a, b):
+        n1, n2 = evalqc.norm_num(a), evalqc.norm_num(b)
+        self.assertTrue(n1 and n2)
+        return evalqc.near_dup_reason(n1, n2)
+
+    def test_integers_do_not_warn(self):
+        # Relative distance makes large integers look close; 1095961 vs 1096061 differs by 100.
+        for a, b in (('1000000', '1000500'), ('1095961', '1096061'), ('0', '1')):
+            with self.subTest(a=a, b=b):
+                self.assertIsNone(self.reason(a, b))
+
+    def test_non_integers_keep_the_relative_rule(self):
+        self.assertEqual(self.reason('1/3', '0.333'), 'within_0.1pct')
+        self.assertEqual(self.reason('0.5', '0.5004'), 'within_0.1pct')
+        self.assertIsNone(self.reason('0.5', '0.5006'))  # 0.12 %, above the threshold
+
+    def test_zero_uses_an_absolute_rule(self):
+        # Relative distance is undefined at zero; the 0.001 threshold is a judgment call.
+        self.assertEqual(self.reason('0', '0.0001'), 'within_abs_0.001')
+        self.assertIsNone(self.reason('0', '0.01'))
+
+    def test_integer_carve_out_is_by_notation(self):
+        # 1000.0 is typed as a decimal, so the relative rule stays for that pair.
+        self.assertEqual(evalqc.norm_num('1000')[1], 'int')
+        self.assertEqual(evalqc.norm_num('1000.0')[1], 'dec')
+        self.assertEqual(self.reason('1000.0', '1000.5'), 'within_0.1pct')
+
+    def test_integer_pair_leaves_w1_empty(self):
+        self.assertEqual(len(run(['1000000', '1000500', '3', '4'])['W1_near_duplicate_numeric']), 0)
+

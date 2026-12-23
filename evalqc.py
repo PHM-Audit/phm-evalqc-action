@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""EvalQC v1.2 — AI评测基准数据质检器（PHM-Audit）
+"""EvalQC v1.3 — AI评测基准数据质检器（PHM-Audit）
 
 对评测数据集(csv/jsonl)做五项机械检查:
   C1 答案合法性      label/answer 不在合法字母域
@@ -19,6 +19,13 @@ v1.2 (2026-12-23, eshaanjain26裁决三条, #4926 issuecomment-7978461855):
                     → 独立警告类, 永不并入C2/C3, 不改变可评分性
   禁止升级+有效选项数  C2/C2n错配对永不升级为unscorable; 每条flag旁报有效选项数与
                     随机猜对概率变化(4→3选项 = 25%→33%), 用数字代替严重度升级
+v1.3 (2026-12-24, eshaanjain26裁决 + 社区PR#1):
+  W1 规则细化      两个纯整数不设近似规则(1000000 vs 1000500不警: 相对距离在大整数上
+                    没有意义, 差多少就是多少); 非整数值保留相对差0.1%(1/3 vs 0.333);
+                    一方为零时按绝对差0.001判(0 vs 0.0001)
+  混合重复漏判修复  精确重复与数值等价同时检查, 每行只下一个判定——
+                    [1/2, 0.5, 2, 2]+答案A 时不再因 C=D 跳过含答案的 A=B
+                    (社区PR#1, moganakumaran)
 
 设计原则(与PHM判定核同源):
   - 纯机械检查，零LLM调用，零网络，结果可复算
@@ -101,12 +108,14 @@ def yield_fail(path, i, kind):
 _NUM = r'[+\-]?\d+(?:\.\d+)?'
 _RE_PCT = re.compile(rf'({_NUM})\s*(?:%|percent|percentage)', re.IGNORECASE)
 _RE_FRAC = re.compile(r'([+\-]?\d+)\s*/\s*([+\-]?\d+)')
+_RE_INT = re.compile(r'[+\-]?\d+')
 _RE_DEC = re.compile(_NUM)
 
 def norm_num(s):
     """精确等价才归一: 1/2 == 0.5 == 50%。全部走有理数(Fraction)精确比较, 不做任何舍入——
     1/3 ≠ 0.3333333333(10位小数), 不同的大整数不因浮点精度合并。
-    返回 (Fraction, kind, unit) 或 None; kind ∈ {'pct','frac','dec'}, unit ∈ {'pct','none'}。"""
+    返回 (Fraction, kind, unit) 或 None; kind ∈ {'pct','frac','int','dec'}, unit ∈ {'pct','none'}。
+    'int' = 纯整数记号(无小数点), W1 对两个 'int' 不设近似规则(v1.3)。"""
     s = s.strip()
     if not s: return None
     m = _RE_PCT.fullmatch(s)
@@ -120,26 +129,38 @@ def norm_num(s):
             if b == 0: return None
             return (Fraction(int(m.group(1)), b), 'frac', 'none')
         except ZeroDivisionError: return None
+    m = _RE_INT.fullmatch(s)
+    if m:
+        return (Fraction(int(s)), 'int', 'none')
     m = _RE_DEC.fullmatch(s)
     if m:
         try: return (Fraction(Decimal(s)), 'dec', 'none')
         except InvalidOperation: return None
     return None
 
-# 近似重复判定阈值: 相对差 ≤ 0.1%。仅用于W1警告, 永不参与C2/C2n/C3的合并判定。
+# 近似重复阈值(W1仅用, 永不参与C2/C2n/C3的合并判定):
+#   非整数值相对差 ≤ 0.1%; 一方为零时绝对差 ≤ 0.001(相对距离在零处无定义);
+#   两个纯整数不设近似规则——相对距离在大整数上没有意义(v1.3, eshaanjain26裁决)。
 NEAR_REL = Fraction(1, 1000)
+NEAR_ABS_ZERO = Fraction(1, 1000)
 
 def near_dup_reason(n1, n2):
     """两个已解析数值是否构成"近似重复"。返回原因字符串或 None。
-    a) 'unit_form'    同数字不同单位形式: 50 vs 50 percent (单位在做功, 合并=发明重复)
-    b) 'within_0.1pct' 数值相近但精确不等: 1/3 vs 0.333"""
-    v1, _, u1 = n1; v2, _, u2 = n2
+    a) 'unit_form'        同数字不同单位形式: 50 vs 50 percent (单位在做功, 合并=发明重复)
+    b) 'within_0.1pct'    非整数值相近但精确不等: 1/3 vs 0.333
+    c) 'within_abs_0.001' 一方为零时按绝对差: 0 vs 0.0001
+    两个纯整数(kind='int')返回 None: 1000000 vs 1000500 不警——差500就是500。"""
+    v1, k1, u1 = n1; v2, k2, u2 = n2
     if v1 == v2: return None
     if u1 != u2:
         if (u2 == 'pct' and v1 == v2 * 100) or (u1 == 'pct' and v2 == v1 * 100):
             return 'unit_form'
+    if k1 == 'int' and k2 == 'int':
+        return None
+    if v1 == 0 or v2 == 0:
+        return 'within_abs_0.001' if abs(v1 - v2) <= NEAR_ABS_ZERO else None
     mx = max(abs(v1), abs(v2))
-    if mx > 0 and abs(v1 - v2) / mx <= NEAR_REL:
+    if abs(v1 - v2) / mx <= NEAR_REL:
         return 'within_0.1pct'
     return None
 
@@ -292,7 +313,7 @@ def main():
             if len(t) > 4 and isinstance(t[4], dict): shifts[t[4]['shift']] += 1
     n_w1 = len(out.get('W1_near_duplicate_numeric', []))
     result = {
-        'tool': 'EvalQC v1.2 (PHM-Audit)',
+        'tool': 'EvalQC v1.3 (PHM-Audit)',
         'scanned': {'files': len(paths), 'rows': total},
         'findings': {k: v for k, v in out.items()},
         'answer_dist': answer_dist(files_data),
