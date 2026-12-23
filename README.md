@@ -21,6 +21,17 @@ GitHub Action wrapping [EvalQC](https://github.com/PHM-Audit) — five mechanica
 
 Findings appear as step warnings; set `fail-on: findings` (default) to fail CI on FLAG/VETO.
 
+## Numeric options, denominator policy and option space (v1.2)
+
+Design worked out with reviewers on [lm-evaluation-harness#4926](https://github.com/EleutherAI/lm-evaluation-harness/issues/4926):
+
+- **Exact equality only.** Options are compared as exact rationals (`fractions.Fraction`, no rounding): `1/2`, `0.5`, `50%` and `50 percent` are the same value; `1/3` vs `0.333` — or vs `0.3333333333` — are not, and two distinct large integers never collapse. Pairs that are exactly equal are reported as **C2n** (or **C3** when the gold letter sits inside the pair).
+- **Near-duplicates are a separate warning, never merged.** **W1** flags pairs that look like duplicates but are not equal: numerically within 0.1 % (`1/3` vs `0.333`) or the same numeral in a different unit form (`50` vs `50 percent`). W1 is a warning only: it never enters C2/C3 and never changes whether an item is scorable.
+- **Wrong pairs are never promoted to unscorable.** A duplicated *wrong* option pair keeps the item scorable (C2/C2n); a pair that contains the *gold* letter makes it unscorable (C3, leaves the denominator, exclusion count reported).
+- **Effective option count next to every flag.** Each C2/C2n/C3 flag carries `n_options`, `n_effective`, `shift` and `guess_odds` (4 → 3 options = 25 % → 33 % random-guess accuracy), and the summary reports `option_space_shifts` — the number tells a reader more than a severity bump would.
+
+Regression (`tests/test_evalqc.py`, 16 tests): exact-equality cases, both rounding regressions fixed in v1.2, W1 cases, never-promote cases, purity. On real data (v1.1 → v1.2, same files) every existing finding is identical row for row — AGIEval 21 files / 7272 rows (C2 5, C3 5, C4 2, duplicate rows 47, format mix 1) and AQuA-RAT 254 rows (C3 4, C2 3); W1 fires once in the real data (AQuA-RAT row 250: `1095961` vs `1096061`).
+
 Scope & honesty: these are structural checks on dataset files only. A clean report does not certify a benchmark's overall validity; a finding deserves human review, not automatic rejection. Assists, never replaces, dataset review.
 
 Part of the [PHM judgement-kernel](https://github.com/PHM-Audit) family (PASS / FLAG / VETO verdicts).

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""EvalQC v1.1 — AI评测基准数据质检器（PHM-Audit）
+"""EvalQC v1.2 — AI评测基准数据质检器（PHM-Audit）
 
 对评测数据集(csv/jsonl)做五项机械检查:
   C1 答案合法性      label/answer 不在合法字母域
@@ -12,6 +12,13 @@ v1.1 (2026-12-23, 三方共识spec: lm-evaluation-harness#4926):
   C2n 数值等价重复   分数/小数/百分比明确等价的选项对(保守: 仅确定等价合并)
   分母影响汇总       C3=unscorable(出分母+排除数报告) / C2=flagged scorable(留分母)
   审计链             文件级sha256 + 扫描参数记录(结果可复现性)
+v1.2 (2026-12-23, eshaanjain26裁决三条, #4926 issuecomment-7978461855):
+  精确相等容差       数值归一改用有理数(Fraction)精确比较, 零舍入——
+                    v1.1的':.10g'格式化会把 1/3 与 0.3333333333、或两个不同的大整数误合并
+  W1 近似重复警告    数值相近但精确不等(1/3 vs 0.333) / 同数字不同单位形式(50 vs 50 percent)
+                    → 独立警告类, 永不并入C2/C3, 不改变可评分性
+  禁止升级+有效选项数  C2/C2n错配对永不升级为unscorable; 每条flag旁报有效选项数与
+                    随机猜对概率变化(4→3选项 = 25%→33%), 用数字代替严重度升级
 
 设计原则(与PHM判定核同源):
   - 纯机械检查，零LLM调用，零网络，结果可复算
@@ -24,6 +31,8 @@ v1.1 (2026-12-23, 三方共识spec: lm-evaluation-harness#4926):
 """
 import argparse, csv, glob, json, os, re, sys
 from collections import Counter, defaultdict
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 
 LETTERS = 'ABCDEFGHIJ'
 
@@ -88,31 +97,72 @@ def load_rows(path, forced_cols=None):
 def yield_fail(path, i, kind):
     print(f"  !! {kind}: {os.path.basename(path)} line {i}", file=sys.stderr)
 
-# ---------- 数值归一化(保守) ----------
+# ---------- 数值归一化(精确有理数, 零舍入) ----------
+_NUM = r'[+\-]?\d+(?:\.\d+)?'
+_RE_PCT = re.compile(rf'({_NUM})\s*(?:%|percent|percentage)', re.IGNORECASE)
+_RE_FRAC = re.compile(r'([+\-]?\d+)\s*/\s*([+\-]?\d+)')
+_RE_DEC = re.compile(_NUM)
+
 def norm_num(s):
-    """明确的数值等价才归一: 1/2 == 0.5 == 50%。字符串相似但数值不同不合并。
-    返回 (canonical, kind) 或 None。"""
+    """精确等价才归一: 1/2 == 0.5 == 50%。全部走有理数(Fraction)精确比较, 不做任何舍入——
+    1/3 ≠ 0.3333333333(10位小数), 不同的大整数不因浮点精度合并。
+    返回 (Fraction, kind, unit) 或 None; kind ∈ {'pct','frac','dec'}, unit ∈ {'pct','none'}。"""
     s = s.strip()
     if not s: return None
-    # 百分比
-    m = re.fullmatch(r'([+\-]?\d+(?:\.\d+)?)\s*%', s)
+    m = _RE_PCT.fullmatch(s)
     if m:
-        try: return (f'{float(m.group(1))/100:.10g}', 'pct')
-        except: return None
-    # 分数 a/b
-    m = re.fullmatch(r'([+\-]?\d+)\s*/\s*([+\-]?\d+)', s)
+        try: return (Fraction(Decimal(m.group(1))) / 100, 'pct', 'pct')
+        except (InvalidOperation, ZeroDivisionError): return None
+    m = _RE_FRAC.fullmatch(s)
     if m:
         try:
             b = int(m.group(2))
             if b == 0: return None
-            return (f'{int(m.group(1))/b:.10g}', 'frac')
-        except: return None
-    # 小数/整数(带符号)
-    m = re.fullmatch(r'[+\-]?\d+(?:\.\d+)?', s)
+            return (Fraction(int(m.group(1)), b), 'frac', 'none')
+        except ZeroDivisionError: return None
+    m = _RE_DEC.fullmatch(s)
     if m:
-        try: return (f'{float(s):.10g}', 'dec')
-        except: return None
+        try: return (Fraction(Decimal(s)), 'dec', 'none')
+        except InvalidOperation: return None
     return None
+
+# 近似重复判定阈值: 相对差 ≤ 0.1%。仅用于W1警告, 永不参与C2/C2n/C3的合并判定。
+NEAR_REL = Fraction(1, 1000)
+
+def near_dup_reason(n1, n2):
+    """两个已解析数值是否构成"近似重复"。返回原因字符串或 None。
+    a) 'unit_form'    同数字不同单位形式: 50 vs 50 percent (单位在做功, 合并=发明重复)
+    b) 'within_0.1pct' 数值相近但精确不等: 1/3 vs 0.333"""
+    v1, _, u1 = n1; v2, _, u2 = n2
+    if v1 == v2: return None
+    if u1 != u2:
+        if (u2 == 'pct' and v1 == v2 * 100) or (u1 == 'pct' and v2 == v1 * 100):
+            return 'unit_form'
+    mx = max(abs(v1), abs(v2))
+    if mx > 0 and abs(v1 - v2) / mx <= NEAR_REL:
+        return 'within_0.1pct'
+    return None
+
+def effective_options(opts):
+    """精确等价(字符全同或数值精确相等)下的有效选项数——并查集并入。
+    返回 {'n_options': n, 'n_effective': k, 'shift': '4->3', 'guess_odds': '25.0%->33.3%'}。
+    4个选项塌成3个, 随机猜对概率从25%变33%——这个数比"严重度升级"更能告诉读者发生了什么。"""
+    idx = [x for x in range(len(opts)) if opts[x]]
+    parent = {x: x for x in idx}
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]; x = parent[x]
+        return x
+    vals = {x: norm_num(opts[x]) for x in idx}
+    for ii, x in enumerate(idx):
+        for y in idx[ii+1:]:
+            if opts[x] == opts[y] or (vals[x] and vals[y] and vals[x][0] == vals[y][0]):
+                rx, ry = find(x), find(y)
+                if rx != ry: parent[rx] = ry
+    n, k = len(idx), len({find(x) for x in idx})
+    pct = lambda d: f'{100 / d:.1f}%'
+    return {'n_options': n, 'n_effective': k, 'shift': f'{n}->{k}',
+            'guess_odds': f'{pct(n)}->{pct(k)}' if k < n else f'{pct(n)} (unchanged)'}
 
 # ---------- 检查层 ----------
 def check_file(path, rows, multi_labels=None, seen_global=None, results=None):
@@ -142,14 +192,15 @@ def check_file(path, rows, multi_labels=None, seen_global=None, results=None):
                     local['C1_bad_answer'].append((name, i, a))
             if not len(opts):
                 local['C1_bad_answer'].append((name, i, a + ' (no options)'))
-        # C2/C3 选项重复+歧义 (v1.1: 分母政策——C3=unscorable出分母, C2=flagged留分母)
+        # C2/C3 选项重复+歧义 (v1.1: 分母政策——C3=unscorable出分母, C2=flagged留分母; v1.2: flag旁报有效选项数)
         if len(nz) >= 2 and len(set(nz)) < len(nz):
             dups = [f"{LETTERS[x]}={LETTERS[y]}" for x in range(len(opts)) for y in range(x+1, len(opts)) if opts[x] and opts[x] == opts[y]]
+            info = effective_options(opts)
             if a and ',' not in a and any(a in p.split('=') for p in dups):
-                local['C3_ambiguous'].append((name, i, dups, a))
+                local['C3_ambiguous'].append((name, i, dups, a, info))
             else:
-                local['C2_dup_options'].append((name, i, dups, a))
-        # C2n 数值等价重复 (保守归一化; gold命中→C3级unscorable)
+                local['C2_dup_options'].append((name, i, dups, a, info))
+        # C2n 数值等价重复 (v1.2: 有理数精确相等, 零舍入; gold命中→C3级unscorable; 错配对永不升级)
         elif len(nz) >= 2:
             norms = [(x, norm_num(opts[x])) for x in range(len(opts)) if opts[x]]
             npairs = []
@@ -158,10 +209,22 @@ def check_file(path, rows, multi_labels=None, seen_global=None, results=None):
                     if nv and nv2 and nv[0] == nv2[0]:
                         npairs.append((f"{LETTERS[x]}={LETTERS[y]}", opts[x], opts[y], nv[1]))
             if npairs:
+                info = effective_options(opts)
                 if a and ',' not in a and any(a in p[0].split('=') for p in npairs):
-                    local['C3_ambiguous'].append((name, i, [p[0] for p in npairs], a))
+                    local['C3_ambiguous'].append((name, i, [p[0] for p in npairs], a, info))
                 else:
-                    local['C2n_num_equiv_dups'].append((name, i, [(p[0], p[1], p[2]) for p in npairs], a))
+                    local['C2n_num_equiv_dups'].append((name, i, [(p[0], p[1], p[2]) for p in npairs], a, info))
+        # W1 近似重复数值选项 (v1.2: 仅警告——永不并入C2/C3, 不改变可评分性; eshaanjain26裁决)
+        if len(nz) >= 2:
+            parsed = [(x, norm_num(opts[x])) for x in range(len(opts)) if opts[x]]
+            near = []
+            for xi, (x, n1) in enumerate(parsed):
+                for (y, n2) in parsed[xi+1:]:
+                    if n1 and n2:
+                        r = near_dup_reason(n1, n2)
+                        if r: near.append((f"{LETTERS[x]}={LETTERS[y]}", opts[x], opts[y], r))
+            if near:
+                local['W1_near_duplicate_numeric'].append((name, i, near, a))
         # C4 同题异答案 (文件内+跨文件) — key用完整字段不截断(截断窗口被passage挤占会造成假重复, 12-17回归实锤)
         key = (q, tuple(opts))
         if q.strip():
@@ -227,22 +290,32 @@ def main():
         except: pass
     n_c3 = len(out.get('C3_ambiguous', []))
     n_c2 = len(out.get('C2_dup_options', [])) + len(out.get('C2n_num_equiv_dups', []))
+    shifts = Counter()
+    for key in ('C2_dup_options', 'C2n_num_equiv_dups', 'C3_ambiguous'):
+        for t in out.get(key, []):
+            if len(t) > 4 and isinstance(t[4], dict): shifts[t[4]['shift']] += 1
+    n_w1 = len(out.get('W1_near_duplicate_numeric', []))
     result = {
-        'tool': 'EvalQC v1.1 (PHM-Audit)',
+        'tool': 'EvalQC v1.2 (PHM-Audit)',
         'scanned': {'files': len(paths), 'rows': total},
         'findings': {k: v for k, v in out.items()},
         'answer_dist': answer_dist(files_data),
         'denominator_impact': {
-            'policy': 'C3 gold-in-pair = unscorable, leaves denominator, report exclusion count; C2/C2n wrong-pair = scorable, flagged, stays in',
+            'policy': 'C3 gold-in-pair = unscorable, leaves denominator, report exclusion count; C2/C2n wrong-pair = scorable, flagged, stays in, never promoted to unscorable; effective option count + guessing-odds shift reported next to each flag (W1 near-duplicates are warnings only)',
             'unscorable_excluded': n_c3,
             'flagged_scorable': n_c2,
+            'option_space_shifts': dict(sorted(shifts.items())),
+            'near_duplicate_warnings': n_w1,
             'score_basis_note': 'report pre/post-repair scores against the same hash basis; eval-config (few-shot/template/seed/harness) must be recorded alongside for comparability'},
-        'audit': {'file_hashes_sha256_16': file_hashes, 'cols': args.cols, 'multi': args.multi},
+        'audit': {'file_hashes_sha256_16': file_hashes, 'cols': args.cols, 'multi': args.multi,
+                  'numeric_tolerance': 'exact rational equality (fractions.Fraction), no rounding; W1 near-duplicate threshold = relative diff <= 0.1%'},
     }
     print(f"== EvalQC == files={len(paths)} rows={total}")
     for k in sorted(out): print(f"  {k}: {len(out[k])}")
     for x in out.get('C4_conflict', [])[:6]:
         print(f"    C4: {x['rows']} labels={x['labels']} | {x['question'][:50]}")
+    if shifts: print(f"  option_space_shifts: {dict(sorted(shifts.items()))}")
+    if n_w1: print(f"  W1 near-duplicate warnings: {n_w1} (warnings only; never merged into C2/C3)")
     print(f"  answer_dist: {result['answer_dist']}")
     if args.out:
         json.dump(result, open(args.out, 'w'), ensure_ascii=False, indent=1)
