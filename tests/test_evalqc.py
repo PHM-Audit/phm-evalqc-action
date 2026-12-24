@@ -190,7 +190,8 @@ if __name__ == '__main__':
 
 
 class TestW1RulesV13(unittest.TestCase):
-    """v1.3 W1 rules per eshaanjain26 (lm-evaluation-harness#4926, issuecomment-8002500110)."""
+    """W1 rules worked out with eshaanjain26 on lm-evaluation-harness#4926:
+    v1.3 (issuecomment-8002500110) and the v1.4 refinement (issuecomment-8017950010)."""
 
     def reason(self, a, b):
         n1, n2 = evalqc.norm_num(a), evalqc.norm_num(b)
@@ -213,11 +214,22 @@ class TestW1RulesV13(unittest.TestCase):
         self.assertEqual(self.reason('0', '0.0001'), 'within_abs_0.001')
         self.assertIsNone(self.reason('0', '0.01'))
 
-    def test_integer_carve_out_is_by_notation(self):
-        # 1000.0 is typed as a decimal, so the relative rule stays for that pair.
+    def test_integer_carve_out_is_by_value(self):
+        # v1.4: carve out by value, not by notation. Notation is kept as information only.
         self.assertEqual(evalqc.norm_num('1000')[1], 'int')
         self.assertEqual(evalqc.norm_num('1000.0')[1], 'dec')
+        # Both sides are integral, so no warning although both are typed as decimals.
+        self.assertIsNone(self.reason('1000.0', '1001.0'))
+        self.assertIsNone(self.reason('1000000', '1000500.0'))
+        self.assertIsNone(self.reason('4/2', '3'))  # 4/2 has the value 2: integral by value
+        self.assertIsNone(self.reason('1000.0', '1000'))  # equal values
+        # One side is not integral, so the relative rule applies: 0.5 over 1000.5 is 0.05 %.
         self.assertEqual(self.reason('1000.0', '1000.5'), 'within_0.1pct')
+
+    def test_zero_boundary_is_pinned(self):
+        # 0 against 0.001 exactly: the gap equals the absolute threshold, and equality counts as near.
+        self.assertEqual(self.reason('0', '0.001'), 'within_abs_0.001')
+        self.assertIsNone(self.reason('0', '0.0011'))
 
     def test_integer_pair_leaves_w1_empty(self):
         self.assertEqual(len(run(['1000000', '1000500', '3', '4'])['W1_near_duplicate_numeric']), 0)
