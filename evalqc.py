@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""EvalQC v1.3 — AI评测基准数据质检器（PHM-Audit）
+"""EvalQC v1.4 — AI评测基准数据质检器（PHM-Audit）
 
 对评测数据集(csv/jsonl)做五项机械检查:
   C1 答案合法性      label/answer 不在合法字母域
@@ -26,6 +26,10 @@ v1.3 (2026-12-24, eshaanjain26裁决 + 社区PR#1):
   混合重复漏判修复  精确重复与数值等价同时检查, 每行只下一个判定——
                     [1/2, 0.5, 2, 2]+答案A 时不再因 C=D 跳过含答案的 A=B
                     (社区PR#1, moganakumaran)
+v1.4 (2026-12-24, eshaanjain26 issuecomment-8017950010):
+  整数豁免改按值    W1 的整数豁免不再看记法(有无小数点), 改看数值本身是否为整数
+                    (精确有理数分母为1): 1000.0 vs 1001.0 不警; 1000.0 vs 1000.5 仍走
+                    相对规则(一侧不是整数); 0 对 0.001 的边界写进测试(等于阈值算近似)
 
 设计原则(与PHM判定核同源):
   - 纯机械检查，零LLM调用，零网络，结果可复算
@@ -115,7 +119,7 @@ def norm_num(s):
     """精确等价才归一: 1/2 == 0.5 == 50%。全部走有理数(Fraction)精确比较, 不做任何舍入——
     1/3 ≠ 0.3333333333(10位小数), 不同的大整数不因浮点精度合并。
     返回 (Fraction, kind, unit) 或 None; kind ∈ {'pct','frac','int','dec'}, unit ∈ {'pct','none'}。
-    'int' = 纯整数记号(无小数点), W1 对两个 'int' 不设近似规则(v1.3)。"""
+    'int' = 纯整数记号(无小数点)。记法只作信息保留; v1.4起W1的整数豁免按值判(见 near_dup_reason)。"""
     s = s.strip()
     if not s: return None
     m = _RE_PCT.fullmatch(s)
@@ -140,22 +144,27 @@ def norm_num(s):
 
 # 近似重复阈值(W1仅用, 永不参与C2/C2n/C3的合并判定):
 #   非整数值相对差 ≤ 0.1%; 一方为零时绝对差 ≤ 0.001(相对距离在零处无定义);
-#   两个纯整数不设近似规则——相对距离在大整数上没有意义(v1.3, eshaanjain26裁决)。
+#   两个整数值(按值, 不看记法)不设近似规则——相对距离在大整数上没有意义(v1.3按记法, v1.4改按值, eshaanjain26)。
 NEAR_REL = Fraction(1, 1000)
 NEAR_ABS_ZERO = Fraction(1, 1000)
+
+def _is_integral(v):
+    """整数值 = 精确有理数的分母为 1。按值判, 与记法无关: 1000、1000.0、4/2 都是整数值。"""
+    return v.denominator == 1
 
 def near_dup_reason(n1, n2):
     """两个已解析数值是否构成"近似重复"。返回原因字符串或 None。
     a) 'unit_form'        同数字不同单位形式: 50 vs 50 percent (单位在做功, 合并=发明重复)
-    b) 'within_0.1pct'    非整数值相近但精确不等: 1/3 vs 0.333
-    c) 'within_abs_0.001' 一方为零时按绝对差: 0 vs 0.0001
-    两个纯整数(kind='int')返回 None: 1000000 vs 1000500 不警——差500就是500。"""
+    b) 'within_0.1pct'    至少一侧不是整数的两值相近但精确不等: 1/3 vs 0.333、1000.0 vs 1000.5
+    c) 'within_abs_0.001' 一方为零时按绝对差(含等于): 0 vs 0.0001、0 vs 0.001
+    两个值都是整数时返回 None: 1000000 vs 1000500、1000.0 vs 1001.0 不警——差多少就是多少。
+    整数按值判(v1.4), 不按是否带小数点: 1000.0 vs 1001.0 不警, 1000.0 vs 1000.5 仍走相对规则。"""
     v1, k1, u1 = n1; v2, k2, u2 = n2
     if v1 == v2: return None
     if u1 != u2:
         if (u2 == 'pct' and v1 == v2 * 100) or (u1 == 'pct' and v2 == v1 * 100):
             return 'unit_form'
-    if k1 == 'int' and k2 == 'int':
+    if _is_integral(v1) and _is_integral(v2):
         return None
     if v1 == 0 or v2 == 0:
         return 'within_abs_0.001' if abs(v1 - v2) <= NEAR_ABS_ZERO else None
@@ -313,7 +322,7 @@ def main():
             if len(t) > 4 and isinstance(t[4], dict): shifts[t[4]['shift']] += 1
     n_w1 = len(out.get('W1_near_duplicate_numeric', []))
     result = {
-        'tool': 'EvalQC v1.3 (PHM-Audit)',
+        'tool': 'EvalQC v1.4 (PHM-Audit)',
         'scanned': {'files': len(paths), 'rows': total},
         'findings': {k: v for k, v in out.items()},
         'answer_dist': answer_dist(files_data),
